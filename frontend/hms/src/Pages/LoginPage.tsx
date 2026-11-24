@@ -38,7 +38,7 @@ const LoginPage = () => {
     <div className="h-screen w-screen flex flex-col items-center justify-center">
       <div className="py-3 text-primary-400 flex gap-1 items-center">
         <IconFirstAidKit size={40} stroke={2.5} />
-        <span className="font-heading font-semibold text-3xl">HSM</span>
+        <span className="font-heading font-semibold text-3xl">HMS</span>
       </div>
       <div className="w-[450px] max-w-[calc(100vw-2rem)] backdrop-blur-md p-10 py-8 rounded-lg border border-gray-200 shadow-lg">
         <form

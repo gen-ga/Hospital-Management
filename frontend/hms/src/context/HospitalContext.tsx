@@ -38,6 +38,7 @@ interface Medication {
 }
 export interface ReceivedPrescription {
   id: string;
+  patientId?: string;
   patient: string;
   doctor: string;
   appointment: string;
@@ -179,6 +180,7 @@ export const HospitalProvider = ({
           const parent = prescriptionLookup.get(item.prescription_id) || {};
           return {
             id: String(item.item_id),
+            patientId: String(parent.patient_id || ""),
             patient:
               patientNames.get(parent.patient_id) ||
               `Patient ${parent.patient_id || ""}`,
@@ -275,6 +277,7 @@ export const HospitalProvider = ({
           };
           return {
             id: String(a.appointment_id),
+            patientId: String(a.patient_id || ""),
             patient: patientNames.get(a.patient_id) || `Patient ${a.patient_id}`,
             doctor: doctorNames.get(a.doctor_id) || `Doctor ${a.doctor_id}`,
             department:
@@ -287,6 +290,13 @@ export const HospitalProvider = ({
             reason: a.reason || "",
             rawStatus: a.status,
             status: labels[a.status] || a.status,
+            priority: a.priority
+              ? a.priority.toLowerCase() === "emergency"
+                ? "Emergency"
+                : a.priority.toLowerCase() === "follow-up" || a.priority.toLowerCase() === "followup"
+                ? "Follow-up"
+                : "Routine"
+              : "Routine",
           };
         }),
         operations: operations.map((o) => ({

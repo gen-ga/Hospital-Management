@@ -309,6 +309,9 @@ class ApiIntegrationTests(unittest.TestCase):
         due = self.client.patch(f"/api/appointments/{own_id}", json={"status": "due"})
         self.assertEqual(due.status_code, 200, due.text)
         self.assertEqual(due.json()["status"], "requested")
+        pri_update = self.client.patch(f"/api/appointments/{own_id}", json={"priority": "emergency"})
+        self.assertEqual(pri_update.status_code, 200, pri_update.text)
+        self.assertEqual(pri_update.json()["priority"], "emergency")
         completed = self.client.patch(f"/api/appointments/{own_id}", json={"status": "completed"})
         self.assertEqual(completed.status_code, 200, completed.text)
         prescribed = self.client.post("/api/prescriptions", json={
@@ -441,6 +444,110 @@ class ApiIntegrationTests(unittest.TestCase):
         me = self.client.get("/api/auth/me")
         self.assertEqual(me.status_code, 200)
         self.assertEqual(me.json()["role"], "PATIENT")
+
+    def test_priority_scheduling_emergency_buffer_and_levels(self):
+        self.login(self.admin_email)
+        # Routine booking stores priority
+        routine = self.client.post("/api/appointments", json={
+            "patient_id": self.patient_id, "doctor_id": self.doctor_id,
+            "scheduled_at": "2031-01-06T09:00:00", "reason": "General Checkup", "priority": "routine",
+        })
+        self.assertEqual(routine.status_code, 201, routine.text)
+        self.assertEqual(routine.json()["priority"], "routine")
+
+        # Follow-up booking stores priority
+        followup = self.client.post("/api/appointments", json={
+            "patient_id": self.other_patient_id, "doctor_id": self.doctor_id,
+            "scheduled_at": "2031-01-06T09:10:00", "reason": "Check stitch", "priority": "follow-up",
+        })
+        self.assertEqual(followup.status_code, 201, followup.text)
+        self.assertEqual(followup.json()["priority"], "follow-up")
+
+        # Fill slots 3, 4, 5, 6
+        extra_patients = [self._add_patient(f"pri_p{i}@example.test") for i in range(4)]
+        for p_id in extra_patients:
+            res = self.client.post("/api/appointments", json={
+                "patient_id": p_id, "doctor_id": self.doctor_id,
+                "scheduled_at": "2031-01-06T09:00:00", "priority": "routine",
+            })
+            self.assertEqual(res.status_code, 201, res.text)
+
+        # Standard 7th booking with routine fails because max per hour (6) is reached
+        blocked_p = self._add_patient("blocked_routine@example.test")
+        fail_routine = self.client.post("/api/appointments", json={
+            "patient_id": blocked_p, "doctor_id": self.doctor_id,
+            "scheduled_at": "2031-01-06T09:00:00", "priority": "routine",
+        })
+        self.assertEqual(fail_routine.status_code, 409)
+
+        # But emergency booking succeeds using emergency buffer capacity!
+        emergency_p = self._add_patient("emergency_patient@example.test")
+        emer_res = self.client.post("/api/appointments", json={
+            "patient_id": emergency_p, "doctor_id": self.doctor_id,
+            "scheduled_at": "2031-01-06T09:00:00", "priority": "emergency",
+        })
+        self.assertEqual(emer_res.status_code, 201, emer_res.text)
+        self.assertEqual(emer_res.json()["priority"], "emergency")
+
+    def test_appointed_doctor_sees_all_patient_prescriptions_history(self):
+        self.login(self.admin_email)
+        # Create Doctor B and link an account
+        doc_b = self.client.post("/api/doctors", json={
+            "department_id": self.department_id, "first_name": "Bob", "last_name": "Doctor",
+            "specialization": "Neurology", "availability": "Weekdays",
+        })
+        self.assertEqual(doc_b.status_code, 201)
+        doc_b_id = doc_b.json()["doctor_id"]
+        self.client.post("/api/auth/admin/users", json={
+            "email": "doctor_b@example.test", "password": "test-password-docb",
+            "role": "DOCTOR", "display_name": "Bob Doctor", "profile_id": doc_b_id,
+        })
+        # Link Doctor A account
+        self.client.post("/api/auth/admin/users", json={
+            "email": "doctor_a@example.test", "password": "test-password-doca",
+            "role": "DOCTOR", "display_name": "Ari Doctor", "profile_id": self.doctor_id,
+        })
+
+        # Add medicine
+        med = self.client.post("/api/medicines", json={"name": "Paracetamol", "category": "Analgesic", "stock_quantity": 50, "unit_price": "0.50"})
+        self.assertEqual(med.status_code, 201)
+        med_id = med.json()["medicine_id"]
+
+        # Doctor A has an appointment with Patient P and writes a prescription (2031-02-03 is Monday)
+        apt_a = self.client.post("/api/appointments", json={
+            "patient_id": self.patient_id, "doctor_id": self.doctor_id,
+            "scheduled_at": "2031-02-03T09:00:00", "reason": "Consultation",
+        })
+        self.assertEqual(apt_a.status_code, 201, apt_a.text)
+
+        rx_a = self.client.post("/api/prescriptions", json={
+            "patient_id": self.patient_id, "doctor_id": self.doctor_id, "appointment_id": apt_a.json()["appointment_id"],
+            "items": [{"medicine_id": med_id, "dosage": "500mg", "frequency": "once", "duration": "3"}],
+        })
+        self.assertEqual(rx_a.status_code, 201, rx_a.text)
+        rx_a_id = rx_a.json()["prescription_id"]
+
+        # Now Doctor B is appointed to Patient P (2031-02-17 is Monday)
+        apt_b = self.client.post("/api/appointments", json={
+            "patient_id": self.patient_id, "doctor_id": doc_b_id,
+            "scheduled_at": "2031-02-17T11:00:00", "reason": "Followup with Neurologist",
+        })
+        self.assertEqual(apt_b.status_code, 201, apt_b.text)
+
+        # Login as Doctor B
+        self.client.post("/api/auth/logout")
+        self.login("doctor_b@example.test", "test-password-docb")
+
+        # Doctor B retrieves prescriptions -> Doctor B CAN see Dr. A's prescription for Patient P!
+        doc_b_prescriptions = self.client.get("/api/prescriptions")
+        self.assertEqual(doc_b_prescriptions.status_code, 200)
+        rx_ids = [rx["prescription_id"] for rx in doc_b_prescriptions.json()]
+        self.assertIn(rx_a_id, rx_ids)
+
+        # Doctor B retrieves prescription-items -> Doctor B can see item details
+        doc_b_items = self.client.get("/api/prescription-items")
+        self.assertEqual(doc_b_items.status_code, 200)
+        self.assertTrue(any(it["prescription_id"] == rx_a_id for it in doc_b_items.json()))
 
 
 if __name__ == "__main__":

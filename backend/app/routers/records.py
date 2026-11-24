@@ -45,6 +45,18 @@ def record_dict(row: Any) -> dict[str, Any]:
     return {key: value.isoformat() if isinstance(value, (date, datetime)) else str(value) if isinstance(value, Decimal) else value for key, value in result.items()}
 
 
+def _doctor_patient_ids_subquery(doctor_id):
+    apt_patients = select(models.Appointment.patient_id).where(models.Appointment.doctor_id == doctor_id)
+    op_patients = select(models.Operation.patient_id).where(models.Operation.lead_doctor_id == doctor_id)
+    visit_patients = select(models.RoomVisit.patient_id).where(models.RoomVisit.doctor_id == doctor_id)
+    return select(models.Patient.patient_id).where(
+        (models.Patient.primary_doctor_id == doctor_id)
+        | (models.Patient.patient_id.in_(apt_patients))
+        | (models.Patient.patient_id.in_(op_patients))
+        | (models.Patient.patient_id.in_(visit_patients))
+    )
+
+
 def _scoped(query, resource: str, user: models.User):
     if user.role == "ADMIN":
         return query
@@ -52,7 +64,7 @@ def _scoped(query, resource: str, user: models.User):
         return query
     if resource == "patients" and user.role == "DOCTOR":
         doctor_id = select(models.Doctor.doctor_id).where(models.Doctor.user_id == user.user_id).scalar_subquery()
-        return query.filter(models.Patient.primary_doctor_id == doctor_id)
+        return query.filter(models.Patient.patient_id.in_(_doctor_patient_ids_subquery(doctor_id)))
     if resource == "patients" and user.role == "PATIENT":
         return query.filter(models.Patient.user_id == user.user_id)
     if resource in PATIENT_OWNED:
@@ -67,13 +79,16 @@ def _scoped(query, resource: str, user: models.User):
             return query.filter(models.Patient.user_id == user.user_id)
         if user.role == "DOCTOR":
             doctor_id = select(models.Doctor.doctor_id).where(models.Doctor.user_id == user.user_id).scalar_subquery()
-            if resource in ("appointments", "operations", "room-visits", "prescriptions"):
-                entity = {"appointments": models.Appointment, "operations": models.Operation, "room-visits": models.RoomVisit, "prescriptions": models.Prescription}[resource]
+            patient_ids = _doctor_patient_ids_subquery(doctor_id)
+            if resource in ("appointments", "operations", "room-visits"):
+                entity = {"appointments": models.Appointment, "operations": models.Operation, "room-visits": models.RoomVisit}[resource]
                 doctor_field = "lead_doctor_id" if resource == "operations" else "doctor_id"
                 return query.filter(getattr(entity, doctor_field) == doctor_id)
+            if resource == "prescriptions":
+                return query.filter(models.Prescription.patient_id.in_(patient_ids))
             if resource == "prescription-items":
-                return query.join(models.Prescription).filter(models.Prescription.doctor_id == doctor_id)
-            return query.filter(models.Report.patient_id.in_(select(models.Patient.patient_id).where(models.Patient.primary_doctor_id == doctor_id)))
+                return query.join(models.Prescription).filter(models.Prescription.patient_id.in_(patient_ids))
+            return query.filter(models.Report.patient_id.in_(patient_ids))
     return query.filter(False)
 
 
@@ -267,6 +282,7 @@ async def create_record(resource: str, request: Request, db: Session = Depends(g
                 reason=payload.get("reason"),
                 notes=payload.get("notes"),
                 status=payload.get("status"),
+                priority=payload.get("priority", "routine"),
             )
             db.commit(); db.refresh(row)
         except IntegrityError as exc:
@@ -330,23 +346,29 @@ async def update_record(resource: str, record_id: int, request: Request, db: Ses
         if set(changes) - allowed:
             raise HTTPException(403, "Patients can only update their contact and demographic details")
     if user.role == "DOCTOR":
-        allowed_by_resource = {"appointments": {"status", "notes"}, "operations": {"status", "report_summary"}, "room-visits": {"status", "notes"}}
+        allowed_by_resource = {"appointments": {"status", "notes", "priority"}, "operations": {"status", "report_summary"}, "room-visits": {"status", "notes"}}
         if set(changes) - allowed_by_resource.get(resource, set()):
-            raise HTTPException(403, "Doctors can only update clinical status and notes on assigned records")
-        if resource == "appointments" and "status" in changes:
-            status = _normalize_appointment_status(changes["status"])
-            if status not in DOCTOR_APPOINTMENT_STATUSES:
-                raise HTTPException(403, "Doctors can mark assigned appointments as scheduled, due, or completed")
+            raise HTTPException(403, "Doctors can only update clinical status, priority, and notes on assigned records")
+        if resource == "appointments":
             if row.status == "cancelled":
                 raise HTTPException(409, "Cannot modify a cancelled appointment")
-            changes["status"] = status
+            if "status" in changes:
+                status = _normalize_appointment_status(changes["status"])
+                if status not in DOCTOR_APPOINTMENT_STATUSES:
+                    raise HTTPException(403, "Doctors can mark assigned appointments as scheduled, due, or completed")
+                changes["status"] = status
+            if "priority" in changes:
+                changes["priority"] = scheduling.normalize_priority(changes["priority"])
         if resource == "operations" and "status" in changes and str(changes["status"]).lower() not in {"scheduled", "in_progress", "completed", "cancelled"}:
             raise HTTPException(422, "Choose a valid operation status")
-    if user.role == "ADMIN" and resource == "appointments" and "status" in changes:
-        status = _normalize_appointment_status(changes["status"])
-        if status not in {"scheduled", "requested", "completed", "cancelled"}:
-            raise HTTPException(422, "Invalid appointment status")
-        changes["status"] = status
+    if user.role == "ADMIN" and resource == "appointments":
+        if "status" in changes:
+            status = _normalize_appointment_status(changes["status"])
+            if status not in {"scheduled", "requested", "completed", "cancelled"}:
+                raise HTTPException(422, "Invalid appointment status")
+            changes["status"] = status
+        if "priority" in changes:
+            changes["priority"] = scheduling.normalize_priority(changes["priority"])
     for key, value in changes.items(): setattr(row, key, value)
     try:
         db.commit(); db.refresh(row)

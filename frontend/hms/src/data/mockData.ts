@@ -38,6 +38,7 @@ export interface Doctor {
 
 export interface Appointment {
   id: string;
+  patientId?: string;
   patient: string;
   doctor: string;
   gender: string;
@@ -47,6 +48,7 @@ export interface Appointment {
   reason: string;
   status: AppointmentStatus;
   rawStatus?: string;
+  priority?: "Emergency" | "Routine" | "Follow-up" | string;
   department?: string;
 }
 

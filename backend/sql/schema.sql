@@ -77,12 +77,14 @@ CREATE TABLE appointments (
     scheduled_at DATETIME NOT NULL,
     reason VARCHAR(500) NULL,
     status VARCHAR(24) NOT NULL DEFAULT 'scheduled',
+    priority VARCHAR(20) NOT NULL DEFAULT 'routine',
     notes TEXT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (appointment_id),
     INDEX ix_appointments_patient_time (patient_id, scheduled_at),
     INDEX ix_appointments_doctor_time (doctor_id, scheduled_at),
     CONSTRAINT chk_appointments_status CHECK (status IN ('requested', 'scheduled', 'completed', 'cancelled')),
+    CONSTRAINT chk_appointments_priority CHECK (priority IN ('emergency', 'routine', 'follow-up')),
     CONSTRAINT fk_appointments_patient FOREIGN KEY (patient_id) REFERENCES patients (patient_id)
         ON UPDATE CASCADE ON DELETE RESTRICT,
     CONSTRAINT fk_appointments_doctor FOREIGN KEY (doctor_id) REFERENCES doctors (doctor_id)

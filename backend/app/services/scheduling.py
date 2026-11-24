@@ -12,9 +12,25 @@ from .. import models
 
 SLOT_MINUTES = 10
 MAX_PER_HOUR = 6
+EMERGENCY_MAX_PER_HOUR = 8
 ACTIVE_STATUSES = {"scheduled", "requested"}
 UNAVAILABLE_LABELS = {"absent", "on leave", "unavailable", "off duty", "inactive"}
 WEEKDAYS = {0, 1, 2, 3, 4}
+
+PRIORITY_EMERGENCY = "emergency"
+PRIORITY_ROUTINE = "routine"
+PRIORITY_FOLLOW_UP = "follow-up"
+VALID_PRIORITIES = {PRIORITY_EMERGENCY, PRIORITY_ROUTINE, PRIORITY_FOLLOW_UP}
+
+
+def normalize_priority(value: str | None) -> str:
+    raw = (value or PRIORITY_ROUTINE).strip().lower().replace("_", "-")
+    if raw in {"emergency", "critical"}:
+        return PRIORITY_EMERGENCY
+    if raw in {"follow-up", "followup", "follow_up"}:
+        return PRIORITY_FOLLOW_UP
+    return PRIORITY_ROUTINE
+
 
 _booking_lock = threading.Lock()
 
@@ -81,8 +97,9 @@ def _active_in_hour(db: Session, doctor_id: int, hour_start: datetime, hour_end:
     return query.order_by(models.Appointment.scheduled_at).all()
 
 
-def remaining_capacity(db: Session, doctor_id: int, hour_start: datetime, hour_end: datetime, *, lock: bool = False) -> int:
-    return max(0, MAX_PER_HOUR - len(_active_in_hour(db, doctor_id, hour_start, hour_end, lock=lock)))
+def remaining_capacity(db: Session, doctor_id: int, hour_start: datetime, hour_end: datetime, *, lock: bool = False, priority: str = PRIORITY_ROUTINE) -> int:
+    cap = EMERGENCY_MAX_PER_HOUR if priority == PRIORITY_EMERGENCY else MAX_PER_HOUR
+    return max(0, cap - len(_active_in_hour(db, doctor_id, hour_start, hour_end, lock=lock)))
 
 
 def first_open_time(
@@ -91,6 +108,7 @@ def first_open_time(
     hour_start: datetime,
     hour_end: datetime,
     preferred_time: datetime | None = None,
+    priority: str = PRIORITY_ROUTINE,
 ) -> datetime | None:
     taken = {row.scheduled_at.replace(second=0, microsecond=0) for row in _active_in_hour(db, doctor_id, hour_start, hour_end)}
     if preferred_time and hour_start <= preferred_time < hour_end:
@@ -98,10 +116,11 @@ def first_open_time(
         if pref not in taken:
             return pref
     cursor = hour_start
+    step = 5 if priority == PRIORITY_EMERGENCY else SLOT_MINUTES
     while cursor < hour_end:
         if cursor not in taken:
             return cursor
-        cursor += timedelta(minutes=SLOT_MINUTES)
+        cursor += timedelta(minutes=step)
     return None
 
 
@@ -179,11 +198,14 @@ def book_appointment(
     reason: str | None = None,
     notes: str | None = None,
     status: str | None = None,
+    priority: str | None = None,
 ) -> models.Appointment:
     if scheduled_at <= datetime.now():
         raise HTTPException(422, "Choose a date and time in the future")
     patient = require_bookable_patient(db, patient_id)
     hour_start, hour_end = hour_window(scheduled_at)
+    norm_priority = normalize_priority(priority)
+    max_cap = EMERGENCY_MAX_PER_HOUR if norm_priority == PRIORITY_EMERGENCY else MAX_PER_HOUR
 
     preferred = db.get(models.Doctor, doctor_id) if doctor_id else None
     if doctor_id and not preferred:
@@ -216,15 +238,16 @@ def book_appointment(
             ranked,
             key=lambda doctor: (
                 0 if preferred_id == doctor.doctor_id else 1,
-                -remaining_capacity(db, doctor.doctor_id, hour_start, hour_end),
+                0 if (norm_priority == PRIORITY_FOLLOW_UP and patient.primary_doctor_id == doctor.doctor_id) else 1,
+                -remaining_capacity(db, doctor.doctor_id, hour_start, hour_end, priority=norm_priority),
                 doctor.doctor_id,
             ),
         )
         for doctor in ranked_by_capacity:
             existing = _active_in_hour(db, doctor.doctor_id, hour_start, hour_end, lock=True)
-            if len(existing) >= MAX_PER_HOUR:
+            if len(existing) >= max_cap:
                 continue
-            open_at = first_open_time(db, doctor.doctor_id, hour_start, hour_end, scheduled_at)
+            open_at = first_open_time(db, doctor.doctor_id, hour_start, hour_end, scheduled_at, priority=norm_priority)
             if open_at is None:
                 continue
             assigned = doctor
@@ -245,12 +268,12 @@ def book_appointment(
 
         # Recheck availability when saving the appointment to prevent concurrent requests from overbooking a doctor
         final_active = _active_in_hour(db, assigned.doctor_id, hour_start, hour_end, lock=True)
-        if len(final_active) >= MAX_PER_HOUR:
+        if len(final_active) >= max_cap:
             alternatives = alternative_slots(db, doctors, hour_start.date(), exclude_hour=hour_start)
             raise SlotUnavailable("This time slot is full. Please choose another available slot.", alternatives)
         taken_times = {a.scheduled_at.replace(second=0, microsecond=0) for a in final_active}
         if start_time.replace(second=0, microsecond=0) in taken_times:
-            open_at = first_open_time(db, assigned.doctor_id, hour_start, hour_end, scheduled_at)
+            open_at = first_open_time(db, assigned.doctor_id, hour_start, hour_end, scheduled_at, priority=norm_priority)
             if open_at is None:
                 alternatives = alternative_slots(db, doctors, hour_start.date(), exclude_hour=hour_start)
                 raise SlotUnavailable("This time slot is full. Please choose another available slot.", alternatives)
@@ -266,6 +289,7 @@ def book_appointment(
             reason=reason,
             notes=notes,
             status=allowed_status,
+            priority=norm_priority,
         )
         db.add(row)
         db.flush()

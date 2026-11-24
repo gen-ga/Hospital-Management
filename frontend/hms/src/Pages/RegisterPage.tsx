@@ -65,7 +65,7 @@ const RegisterPage = () => {
     <div className="min-h-screen w-screen py-10 px-4 flex flex-col items-center justify-center bg-gray-50/50">
       <div className="py-3 text-primary-400 flex gap-1 items-center">
         <IconFirstAidKit size={40} stroke={2.5} />
-        <span className="font-heading font-semibold text-3xl">HSM</span>
+        <span className="font-heading font-semibold text-3xl">HMS</span>
       </div>
       <div className="w-[620px] max-w-full backdrop-blur-md p-6 sm:p-10 rounded-xl border border-gray-200 bg-white shadow-xl">
         <form onSubmit={form.onSubmit(submit)} className="flex flex-col gap-6">

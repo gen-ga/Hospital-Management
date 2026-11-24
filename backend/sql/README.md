@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/33634730/README.md)
 # Hospital Management System database
 
 `schema.sql` is the canonical fresh-install schema for MySQL 8+. It creates the 13 target application tables and does not drop existing objects. Do not run it against the current database; the migration has already been applied.
